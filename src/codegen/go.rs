@@ -318,30 +318,70 @@ fn render_schema(
                 Ok::<_, Box<dyn Error>>(())
             })?;
 
-            // Constructor function.
-            buf.writeln(format!("func New{name}{generic_decl}("));
-            buf.indent();
-            for field in &fields_no_consts {
-                if let TupleField::Normal { name, schema, .. } = field {
-                    buf.start_line();
-                    buf.write(format!("{name} "));
-                    render_schema(schemas, buf, None, schema)?;
-                    buf.write(",");
-                    buf.end_line();
+            // Constructor functions. A field titled `attr` whose type takes an
+            // attribute name as one of its variants (e.g. an `AggregateExpr`)
+            // keeps a plain `string` in `New{name}`, which is how such fields
+            // were typed before they accepted expressions. `New{name}Expr`
+            // takes the full type.
+            let attr_field = fields_no_consts.iter().find_map(|field| {
+                let TupleField::Normal {
+                    name: field_name,
+                    schema: OpenApiSchema::Ref { sref, .. },
+                } = field
+                else {
+                    return None;
+                };
+                if field_name != "attr" {
+                    return None;
                 }
+                let target = strip_schema_ref_prefix(sref).ok()?;
+                let variant = shared::scalar_variants(schemas, target)
+                    .string()?
+                    .to_string();
+                Some((field_name.as_str(), variant))
+            });
+            if attr_field.is_some() && schemas.contains_key(&format!("{name}Expr")) {
+                Err(format!(
+                    "constructor New{name}Expr conflicts with type {name}Expr"
+                ))?
             }
-            buf.unindent();
-            buf.write_block(format!(") {name}{generic_inst}"), |buf| {
-                buf.write_block(format!("return {name}{generic_inst}"), |buf| {
-                    for field in &fields_no_consts {
-                        if let TupleField::Normal { name, .. } = field {
-                            buf.writeln(format!("{name},"));
+            let constructors = match &attr_field {
+                Some(attr_field) => vec![(String::new(), Some(attr_field)), ("Expr".into(), None)],
+                None => vec![(String::new(), None)],
+            };
+            for (suffix, string_field) in constructors {
+                buf.writeln(format!("func New{name}{suffix}{generic_decl}("));
+                buf.indent();
+                for field in &fields_no_consts {
+                    if let TupleField::Normal { name, schema, .. } = field {
+                        buf.start_line();
+                        buf.write(format!("{name} "));
+                        match string_field {
+                            Some((field_name, _)) if field_name == name => buf.write("string"),
+                            _ => render_schema(schemas, buf, None, schema)?,
                         }
+                        buf.write(",");
+                        buf.end_line();
                     }
+                }
+                buf.unindent();
+                buf.write_block(format!(") {name}{generic_inst}"), |buf| {
+                    buf.write_block(format!("return {name}{generic_inst}"), |buf| {
+                        for field in &fields_no_consts {
+                            if let TupleField::Normal { name, .. } = field {
+                                match string_field {
+                                    Some((field_name, variant)) if field_name == name => {
+                                        buf.writeln(format!("{variant}({name}),"))
+                                    }
+                                    _ => buf.writeln(format!("{name},")),
+                                }
+                            }
+                        }
+                        Ok::<_, Box<dyn Error>>(())
+                    })?;
                     Ok::<_, Box<dyn Error>>(())
                 })?;
-                Ok::<_, Box<dyn Error>>(())
-            })?;
+            }
 
             buf.write_block(
                 format!("func (v {name}{generic_inst}) MarshalJSON() ([]byte, error)"),
