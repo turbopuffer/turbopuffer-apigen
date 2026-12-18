@@ -11,9 +11,11 @@ mod util;
 const TYPE_PREFIXES: &[&str] = &[
     "Aggregate",
     "ComputeAttribute",
+    "DateUnit",
     "Expr",
     "Filter",
     "GroupBy",
+    "NumericType",
     "RankBy",
     "RerankBy",
 ];

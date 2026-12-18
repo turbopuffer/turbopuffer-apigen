@@ -100,6 +100,7 @@ fn topological_sort(
     let mut visited = HashSet::new();
     for name in spec.managed_schemas.keys() {
         let schema = OpenApiSchema::Ref {
+            _description: None,
             sref: format!("{SCHEMA_REF_PREFIX}{name}"),
             title: None,
             x_turbopuffer_variant_name: None,
@@ -227,12 +228,7 @@ fn render_schema(
             _type: _,
             title: _,
         } => buf.write("bool"),
-        OpenApiSchema::Number {
-            _description: _,
-            _type: _,
-            title: _,
-            x_turbopuffer_width: _,
-        } => buf.write("float"),
+        OpenApiSchema::Number { .. } => buf.write("float"),
         OpenApiSchema::Const {
             _description: _,
             sconst,

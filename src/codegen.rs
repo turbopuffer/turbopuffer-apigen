@@ -34,7 +34,8 @@ impl OpenApiSpec {
         for (k, v) in schemas {
             let k = k.as_str().unwrap().to_string();
             if type_prefixes.iter().any(|prefix| k.starts_with(prefix)) {
-                let schema = serde_yaml::from_value(v.clone())?;
+                let schema = serde_yaml::from_value(v.clone())
+                    .map_err(|e| format!("parsing schema {k}: {e}"))?;
                 spec.managed_schemas.insert(k, schema);
             } else {
                 all_schemas.insert(k);
@@ -152,6 +153,14 @@ pub enum OpenApiSchema {
         title: Option<String>,
         #[serde(rename = "x-turbopuffer-width")]
         x_turbopuffer_width: Option<u32>,
+        #[serde(rename = "minimum")]
+        _minimum: Option<f64>,
+        #[serde(rename = "maximum")]
+        _maximum: Option<f64>,
+        /// When used in an `anyOf` schema, the name to use for the variant (if
+        /// the target language requires variants to be explicitly named).
+        #[serde(rename = "x-turbopuffer-variant-name")]
+        x_turbopuffer_variant_name: Option<String>,
     },
     Boolean {
         #[serde(rename = "description")]
@@ -170,6 +179,8 @@ pub enum OpenApiSchema {
         title: Option<String>,
     },
     Ref {
+        #[serde(rename = "description")]
+        _description: Option<String>,
         #[serde(rename = "$ref")]
         sref: String,
         #[serde(rename = "title")]

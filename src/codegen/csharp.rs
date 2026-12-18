@@ -14,6 +14,7 @@ use crate::{
 
 pub fn render(mut spec: OpenApiSpec) -> Result<CodegenBuf, Box<dyn Error>> {
     shared::extract_any_of_tuples(&mut spec.managed_schemas, ConflictBehavior::AppendSuffix)?;
+    shared::wrap_variants_with_multiple_parents(&mut spec.managed_schemas)?;
     let ctx = RenderCtx {
         inherits: shared::compute_inherits(&spec.managed_schemas)?,
         objects_as_tuples: shared::rewrite_single_field_objects_to_tuples(
@@ -132,6 +133,30 @@ fn render_schema_top_level(
                 },
                 |buf| {
                     buf.writeln("writer.WriteStringValue(this.Value);");
+                    Ok(())
+                },
+            )?;
+        }
+        OpenApiSchema::Number { .. } => {
+            render_wrapper_class(
+                ctx,
+                buf,
+                name,
+                |buf| {
+                    buf.start_line();
+                    buf.write("public ");
+                    render_schema_inline(buf, schema)?;
+                    buf.write(" Value { get; } = value;");
+                    buf.end_line();
+                    Ok(())
+                },
+                |buf| {
+                    render_schema_inline(buf, schema)?;
+                    buf.write(" value");
+                    Ok(())
+                },
+                |buf| {
+                    buf.writeln("writer.WriteNumberValue(this.Value);");
                     Ok(())
                 },
             )?;
@@ -497,6 +522,24 @@ fn render_any_of_refs(
         render_factory(ctx, buf, sref, &factory_name)?;
     }
 
+    // Implicit conversions from a bare string or number, when exactly one
+    // variant (or a variant of a nested `anyOf`) takes one. For example, an
+    // attribute name converts to an `AggregateExpr`, so callers can write
+    // `AggregateBy.Sum("price")`.
+    let scalars = shared::scalar_variants(&ctx.schemas, name);
+    if let Some(variant) = scalars.string() {
+        buf.writeln(format!(
+            "public static implicit operator {name}(string value) => new {variant}(value);"
+        ));
+    }
+    if let Some(variant) = scalars.number() {
+        buf.start_line();
+        buf.write(format!("public static implicit operator {name}("));
+        render_schema_inline(buf, &ctx.schemas[variant])?;
+        buf.write(format!(" value) => new {variant}(value);"));
+        buf.end_line();
+    }
+
     buf.unindent();
     buf.writeln("}");
     buf.writeln("");
@@ -643,6 +686,13 @@ fn render_factory(
             buf.writeln(format!(
                 "public static {sref} {factory_name}(string value) => new {sref}(value);"
             ));
+        }
+        number @ OpenApiSchema::Number { .. } => {
+            buf.start_line();
+            buf.write(format!("public static {sref} {factory_name}("));
+            render_schema_inline(buf, number)?;
+            buf.write(format!(" value) => new {sref}(value);"));
+            buf.end_line();
         }
         OpenApiSchema::Ref { sref: inner, .. } => {
             let inner = strip_schema_ref_prefix(inner)?;
