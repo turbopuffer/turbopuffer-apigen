@@ -55,6 +55,26 @@ fn render_schema_top_level(
             );
             Ok(())
         }
+        OpenApiSchema::Number { .. } => {
+            // Top-level number schemas are `anyOf` variants. They become a
+            // defined float type plus a matching constructor, and marshal as
+            // the underlying number.
+            buf.start_line();
+            buf.write(format!("type {name} "));
+            render_schema(schemas, buf, None, schema)?;
+            buf.end_line();
+
+            buf.start_line();
+            buf.write(format!("func New{name}(value "));
+            render_schema(schemas, buf, None, schema)?;
+            buf.write(format!(") {name} {{"));
+            buf.end_line();
+            buf.indent();
+            buf.writeln(format!("return {name}(value)"));
+            buf.unindent();
+            buf.writeln("}");
+            Ok(())
+        }
         OpenApiSchema::Map {
             additional_properties,
             ..
@@ -355,10 +375,8 @@ fn render_schema(
             title: _,
         } => buf.write("bool"),
         OpenApiSchema::Number {
-            _description: _,
-            _type: _,
-            title: _,
             x_turbopuffer_width,
+            ..
         } => match x_turbopuffer_width {
             Some(32) => buf.write("float32"),
             None | Some(64) => buf.write("float64"),

@@ -11,6 +11,7 @@ use crate::{
 
 pub fn render(mut spec: OpenApiSpec) -> Result<CodegenBuf, Box<dyn Error>> {
     shared::extract_any_of_tuples(&mut spec.managed_schemas, ConflictBehavior::AppendSuffix)?;
+    shared::wrap_variants_with_multiple_parents(&mut spec.managed_schemas)?;
     let ctx = RenderCtx {
         inherits: shared::compute_inherits(&spec.managed_schemas)?,
         objects_as_tuples: shared::rewrite_single_field_objects_to_tuples(
@@ -127,6 +128,41 @@ fn render_schema_top_level(
                 buf.writeln("@JvmSynthetic");
                 buf.writeln(format!(
                     "internal fun create(value: String): {name} = {name}(value)"
+                ));
+            });
+
+            buf.writeln("}");
+            Ok(())
+        }
+        OpenApiSchema::Number { .. } => {
+            // Top-level number schemas are `anyOf` variants. They become
+            // wrapper classes that serialize transparently as the underlying
+            // number via `@JsonValue`. The value is a `Number` rather than a
+            // `Double`, so an integer serializes as `100`, not `100.0`, which
+            // the API wouldn't convert to an integer type.
+            let number_type = "Number";
+            buf.start_line();
+            buf.write(format!(
+                "class {name} private constructor(value: {number_type})"
+            ));
+            if let Some(inherits) = ctx.inherits.get(name) {
+                buf.write(format!(" : {inherits}()"));
+            }
+            buf.write(" {");
+            buf.end_line();
+
+            buf.indent();
+            buf.writeln("@JsonValueAnnotation");
+            buf.writeln(format!("private val value: {number_type} = value"));
+            buf.write_block("override fun toString(): String", |buf| {
+                buf.writeln("return jsonMapper.writeValueAsString(value)");
+            });
+            buf.unindent();
+
+            buf.write_block("companion object", |buf| {
+                buf.writeln("@JvmSynthetic");
+                buf.writeln(format!(
+                    "internal fun create(value: {number_type}): {name} = {name}(value)"
                 ));
             });
 
@@ -402,10 +438,8 @@ fn render_schema(
             title: _,
         } => buf.write("Boolean"),
         OpenApiSchema::Number {
-            _description: _,
-            _type: _,
-            title: _,
             x_turbopuffer_width,
+            ..
         } => match x_turbopuffer_width {
             Some(32) => buf.write("Float"),
             None | Some(64) => buf.write("Double"),
@@ -513,6 +547,7 @@ fn render_any_of_refs(
                             old_func_name: &format!("{sref}.create"),
                             prefix_items,
                         })?;
+                        render_string_overload(ctx, buf, &new_func_name, sref, prefix_items)?;
                     }
                     OpenApiSchema::ArrayList { items, .. } => {
                         buf.writeln("@JvmStatic");
@@ -526,6 +561,12 @@ fn render_any_of_refs(
                         buf.writeln("@JvmStatic");
                         buf.writeln(format!(
                             "public fun {new_func_name}(value: String): {sref} = {sref}.create(value)"
+                        ));
+                    }
+                    OpenApiSchema::Number { .. } => {
+                        buf.writeln("@JvmStatic");
+                        buf.writeln(format!(
+                            "public fun {new_func_name}(value: Number): {sref} = {sref}.create(value)"
                         ));
                     }
                     OpenApiSchema::Ref { sref: inner, .. } => {
@@ -655,6 +696,64 @@ fn render_array_tuple_constructor(
     buf.write(")");
     buf.end_line();
 
+    Ok(())
+}
+
+/// Emits an overload of a tuple factory that takes a `String` in place of its
+/// one field whose type has a single string variant (e.g. an attribute name
+/// in place of an expression), so `AggregateBy.sum("price")` works as well as
+/// `AggregateBy.sum(AggregateExpr.attr("price"))`.
+fn render_string_overload(
+    ctx: &RenderCtx,
+    buf: &mut CodegenBuf,
+    func_name: &str,
+    class_name: &str,
+    prefix_items: &[OpenApiSchema],
+) -> Result<(), Box<dyn Error>> {
+    let fields = shared::build_tuple_fields(prefix_items);
+    let mut convertible = fields.iter().filter_map(|field| {
+        let TupleField::Normal {
+            name,
+            schema: OpenApiSchema::Ref { sref, .. },
+        } = field
+        else {
+            return None;
+        };
+        let target = strip_schema_ref_prefix(sref).ok()?;
+        let variants = shared::scalar_variants(&ctx.schemas, target);
+        Some((name.clone(), variants.string()?.to_string()))
+    });
+    let (Some((field_name, string_variant)), None) = (convertible.next(), convertible.next())
+    else {
+        return Ok(());
+    };
+
+    buf.writeln("@JvmStatic");
+    buf.start_line();
+    buf.write(format!("public fun {func_name}("));
+    for field in &fields {
+        if let TupleField::Normal { name, schema } = field {
+            buf.write(format!("{name}: "));
+            if *name == field_name {
+                buf.write("String");
+            } else {
+                render_schema(ctx, buf, name, schema)?;
+            }
+            buf.write(", ");
+        }
+    }
+    buf.write(format!("): {class_name} = {func_name}("));
+    for field in &fields {
+        if let TupleField::Normal { name, .. } = field {
+            if *name == field_name {
+                buf.write(format!("{string_variant}.create({name}),"));
+            } else {
+                buf.write(format!("{name},"));
+            }
+        }
+    }
+    buf.write(")");
+    buf.end_line();
     Ok(())
 }
 

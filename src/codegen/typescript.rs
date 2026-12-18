@@ -137,12 +137,7 @@ fn render_schema(
                 buf.write("string");
             }
         }
-        OpenApiSchema::Number {
-            _description: _,
-            _type: _,
-            title: _,
-            x_turbopuffer_width: _,
-        } => buf.write("number"),
+        OpenApiSchema::Number { .. } => buf.write("number"),
         OpenApiSchema::Boolean {
             _description: _,
             _type: _,
