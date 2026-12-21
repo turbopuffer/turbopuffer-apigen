@@ -23,8 +23,8 @@ pub fn extract_any_of_tuples(
     //   - `ArrayTuple` schemas with a single `Const` in `prefixItems`: the
     //     variant name is derived from `x-turbopuffer-variant-name` or the
     //     `Const` value.
-    //   - `String` schemas: the variant name must be supplied explicitly via
-    //     `x-turbopuffer-variant-name`.
+    //   - `String` and `Number` schemas: the variant name must be supplied
+    //     explicitly via `x-turbopuffer-variant-name`.
     //   - `Map` schemas matching the alias-tuple pattern (`Map<String, [Const,
     //     attr]>`): the variant name is derived from
     //     `x-turbopuffer-variant-name` or the inner tuple's `Const` value.
@@ -60,6 +60,7 @@ pub fn extract_any_of_tuples(
                     sref,
                     title,
                     x_turbopuffer_variant_name,
+                    ..
                 } = item
                 {
                     let unmanaged = sref
@@ -117,6 +118,10 @@ pub fn extract_any_of_tuples(
                         x_turbopuffer_variant_name: Some(name),
                         ..
                     }
+                    | OpenApiSchema::Number {
+                        x_turbopuffer_variant_name: Some(name),
+                        ..
+                    }
                     | OpenApiSchema::Map {
                         x_turbopuffer_variant_name: Some(name),
                         ..
@@ -141,6 +146,7 @@ pub fn extract_any_of_tuples(
                 let item = mem::replace(
                     item,
                     OpenApiSchema::Ref {
+                        _description: None,
                         sref: format!("{SCHEMA_REF_PREFIX}{name}"),
                         title: Some(ref_title),
                         x_turbopuffer_variant_name: None,
@@ -268,6 +274,121 @@ pub fn snake_to_camel_case(input: &str) -> String {
         }
     }
     s
+}
+
+/// Gives every `anyOf` variant a single parent, for languages that render
+/// variants as subclasses of their enclosing `anyOf` (which allows only one
+/// base class).
+///
+/// A managed schema can be a variant of more than one `anyOf`: for example,
+/// `AggregateExpr` is both an `AggregateExprOperand` and a `GroupByFunction`.
+/// The first enclosing `anyOf` by name keeps the schema as a direct variant.
+/// In each of the others, the variant is replaced with a reference to a new
+/// wrapper schema named `{AnyOf}{Variant}`, which renders as a class holding
+/// the value and serializing it transparently.
+///
+/// Must run after [`extract_any_of_tuples`], whose `anyOf` variants are all
+/// references by then.
+pub fn wrap_variants_with_multiple_parents(
+    schemas: &mut BTreeMap<String, OpenApiSchema>,
+) -> Result<(), Box<dyn Error>> {
+    let mut first_parent: BTreeMap<String, String> = BTreeMap::new();
+    let mut new_schemas = BTreeMap::new();
+    for (name, schema) in &mut *schemas {
+        let OpenApiSchema::AnyOf { any_of, .. } = schema else {
+            continue;
+        };
+        for item in any_of {
+            let OpenApiSchema::Ref { sref, .. } = item else {
+                continue;
+            };
+            let target = strip_schema_ref_prefix(sref)?.to_string();
+            let Some(parent) = first_parent.get(&target) else {
+                first_parent.insert(target, name.clone());
+                continue;
+            };
+            if parent == name {
+                Err(format!("anyOf {name}: duplicate variant {target}"))?
+            }
+            let wrapper = format!("{name}{target}");
+            let item = mem::replace(
+                item,
+                OpenApiSchema::Ref {
+                    _description: None,
+                    sref: format!("{SCHEMA_REF_PREFIX}{wrapper}"),
+                    title: Some(wrapper.clone()),
+                    x_turbopuffer_variant_name: None,
+                },
+            );
+            if new_schemas.insert(wrapper.clone(), item).is_some() {
+                Err(format!(
+                    "wrapping variant failed: duplicate schema name: {wrapper}"
+                ))?
+            }
+        }
+    }
+    for (name, schema) in new_schemas {
+        if schemas.insert(name.clone(), schema).is_some() {
+            Err(format!(
+                "wrapping variant failed: duplicate schema name: {name}"
+            ))?
+        }
+    }
+    Ok(())
+}
+
+/// The concrete `String` and `Number` variants of an `anyOf`-of-`$ref` schema,
+/// including those of nested `anyOf` variants, which are its subtypes.
+#[derive(Debug, Default)]
+pub struct ScalarVariants {
+    pub strings: Vec<String>,
+    pub numbers: Vec<String>,
+}
+
+impl ScalarVariants {
+    /// The only `String` variant, if there is exactly one.
+    pub fn string(&self) -> Option<&str> {
+        match self.strings.as_slice() {
+            [s] => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The only `Number` variant, if there is exactly one.
+    pub fn number(&self) -> Option<&str> {
+        match self.numbers.as_slice() {
+            [n] => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// Collects the scalar variants of `name`, for languages that let callers pass
+/// a bare string or number where the `anyOf` is expected (via overloads or
+/// implicit conversions).
+pub fn scalar_variants(schemas: &BTreeMap<String, OpenApiSchema>, name: &str) -> ScalarVariants {
+    fn collect(schemas: &BTreeMap<String, OpenApiSchema>, name: &str, out: &mut ScalarVariants) {
+        let Some(OpenApiSchema::AnyOf { any_of, .. }) = schemas.get(name) else {
+            return;
+        };
+        for item in any_of {
+            let OpenApiSchema::Ref { sref, .. } = item else {
+                continue;
+            };
+            let Some(target) = sref.strip_prefix(SCHEMA_REF_PREFIX) else {
+                continue;
+            };
+            match schemas.get(target) {
+                Some(OpenApiSchema::String { .. }) => out.strings.push(target.to_string()),
+                Some(OpenApiSchema::Number { .. }) => out.numbers.push(target.to_string()),
+                Some(OpenApiSchema::AnyOf { .. }) => collect(schemas, target, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = ScalarVariants::default();
+    collect(schemas, name, &mut out);
+    out
 }
 
 /// For each `anyOf`-of-`$ref` schema, records which variant inherits from
